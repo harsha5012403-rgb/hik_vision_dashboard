@@ -255,6 +255,21 @@ class HikCentralClient:
         )
         return res_b if res_b.get("code") == "0" else res
 
+    def delete_face(self, person_id: str) -> Dict[str, Any]:
+        """
+        Removes a person's face photo but keeps the person (e.g. parent withdrew photo consent).
+        POST /artemis/api/resource/v1/person/face/delete {"personId"}
+
+        UNVERIFIED on this HikCentral version (V3.1): the endpoint name/body follow the Artemis
+        naming of person/face/update but have not been tested against the site server. Callers must
+        surface the returned HikCentral error text if code != "0".
+        """
+        status, res = self.sign_and_request(
+            "/artemis/api/resource/v1/person/face/delete",
+            body={"personId": str(person_id)},
+        )
+        return res
+
     def delete_student(self, person_id: str) -> Dict[str, Any]:
         """
         Tries POST /artemis/api/resource/v1/person/single/delete,
@@ -331,6 +346,21 @@ class HikCentralClient:
 
         return {"code": "-1", "msg": "No privilege_group_id provided."}
 
+    def remove_person_from_access_level(self, person_id: str, privilege_group_id: str) -> Dict[str, Any]:
+        """
+        Removes a person from an access level (privilege group) so the doors refuse them.
+        POST /artemis/api/acs/v1/privilege/group/single/deletePersons
+        {"privilegeGroupId", "type": 1, "list": [{"id": personId}]}
+
+        UNVERIFIED on this HikCentral version (V3.1): mirrors the verified single/addPersons call but
+        has not been tested against the site server.
+        """
+        status, res = self.sign_and_request(
+            "/artemis/api/acs/v1/privilege/group/single/deletePersons",
+            body={"privilegeGroupId": str(privilege_group_id), "type": 1, "list": [{"id": str(person_id)}]},
+        )
+        return res
+
     def get_acs_devices(self, page_no: int = 1, page_size: int = 100) -> Dict[str, Any]:
         """POST /artemis/api/resource/v1/acsDevice/acsDeviceList (status '1' = online)."""
         status, res = self.sign_and_request(
@@ -372,6 +402,33 @@ class HikCentralClient:
                 "endTime": end_time,
                 "doorIndexCodes": door_index_codes,
                 "personId": person_id,
+            },
+        )
+        return res
+
+    def get_door_events_by_type(
+        self,
+        door_index_codes: list,
+        start_time: str,
+        end_time: str,
+        event_type: int,
+        page_no: int = 1,
+        page_size: int = 100,
+    ) -> Dict[str, Any]:
+        """
+        POST /artemis/api/acs/v1/door/events — access records of every person for one event type
+        (e.g. 196893 = face recognised, access granted). On V3.1 doorIndexCodes is mandatory and one of
+        eventType/personName/personId/personCode must be set; this variant sets eventType.
+        """
+        status, res = self.sign_and_request(
+            "/artemis/api/acs/v1/door/events",
+            body={
+                "pageNo": page_no,
+                "pageSize": page_size,
+                "startTime": start_time,
+                "endTime": end_time,
+                "doorIndexCodes": door_index_codes,
+                "eventType": event_type,
             },
         )
         return res

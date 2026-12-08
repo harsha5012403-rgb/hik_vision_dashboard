@@ -12,6 +12,7 @@ import requests
 from flask import Flask, jsonify, render_template, request
 from dotenv import load_dotenv
 from hikcentral_client import HikCentralClient
+import hik_common
 
 # Load environment variables
 load_dotenv()
@@ -81,50 +82,10 @@ def set_student_gates(student_id: str, gates) -> None:
 
 def build_gate_map() -> dict:
     """
-    Builds {gateId: {...}} from HikCentral access levels + device list.
-    HikCentral's API can only grant access through access levels, so each gate (door) is mapped
-    to the access level covering it with the fewest doors (first one wins a tie, e.g. 241 -> 'test door').
-    Gates that share that level are 'linked': granting one grants the others.
+    Builds {gateId: {...}} from HikCentral access levels + device list (see hik_common.build_gate_map).
     Raises RuntimeError if HikCentral can't be read.
     """
-    lv_res = client.get_access_levels()
-    if lv_res.get("code") != "0":
-        raise RuntimeError(f"Could not read access levels: {_hik_error(lv_res)}")
-    levels = (lv_res.get("data") or {}).get("list", [])
-
-    dev_res = client.get_acs_devices()
-    online_by_ip = {}
-    if dev_res.get("code") == "0":
-        for d in (dev_res.get("data") or {}).get("list", []):
-            online_by_ip[d.get("acsDevIp") or d.get("acsDevName")] = str(d.get("status")) == "1"
-
-    # door -> candidate levels
-    candidates = {}
-    for lv in levels:
-        doors = [e.get("Element", {}).get("BaseInfo", {}) for e in lv.get("ElementList", [])]
-        for info in doors:
-            name = info.get("Name")
-            if name:
-                candidates.setdefault(name, []).append((len(doors), lv, info))
-
-    gates = {}
-    for door_name, opts in candidates.items():
-        _, lv, info = min(opts, key=lambda o: o[0])  # min() keeps the first on ties
-        # Door names look like "192.168.20.243_Door_1": the part before "_Door" is the device
-        device, _, door = door_name.partition("_Door")
-        gates[door_name] = {
-            "gateId": door_name,
-            "device": device,
-            "door": f"Door{door}" if door else door_name,
-            "area": info.get("AreaName") or "",
-            "online": online_by_ip.get(device),
-            "accessLevelId": str(lv.get("privilegeGroupId")),
-            "accessLevelName": lv.get("privilegeGroupName"),
-        }
-    for g in gates.values():
-        g["linkedWith"] = sorted(o["device"] for o in gates.values()
-                                 if o["accessLevelId"] == g["accessLevelId"] and o["gateId"] != g["gateId"])
-    return gates
+    return hik_common.build_gate_map(client)
 
 
 def _strip_data_uri(photo_b64: str) -> str:
@@ -134,7 +95,7 @@ def _strip_data_uri(photo_b64: str) -> str:
 
 
 def _hik_error(res: dict) -> str:
-    return f"[{res.get('code')}] {res.get('msg')}"
+    return hik_common.hik_error(res)
 
 
 def sync_student_to_hik(student: dict, gates=None) -> dict:
@@ -654,12 +615,14 @@ def delete_student(person_id: str):
 
 if __name__ == "__main__":
     port = int(os.getenv("FLASK_PORT", 5001))
-    debug = os.getenv("FLASK_DEBUG", "True").lower() in ("true", "1", "yes")
+    # Debug off and loopback-only by default: the dashboard has no login and holds HikCentral keys.
+    debug = os.getenv("FLASK_DEBUG", "False").lower() in ("true", "1", "yes")
+    host = os.getenv("FLASK_HOST", "127.0.0.1")
 
     print("=" * 60)
-    print(f"HikCentral Student Dashboard starting on http://localhost:{port}")
+    print(f"HikCentral Student Dashboard starting on http://{host}:{port}")
     print(f"HikCentral Artemis Gateway: {client.host}")
     print(f"Target Org: {TEST_ORG_NAME} (orgIndexCode: {get_target_org_code()})")
     print("=" * 60)
 
-    app.run(host="0.0.0.0", port=port, debug=debug)
+    app.run(host=host, port=port, debug=debug)

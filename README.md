@@ -92,6 +92,9 @@ python3 app.py
 Open your browser at:
 👉 **[http://localhost:5001](http://localhost:5001)**
 
+The dashboard binds to `127.0.0.1` with Flask debug off by default (it has no login and holds the
+HikCentral keys). Override with `FLASK_HOST` / `FLASK_DEBUG` in `.env` only if you understand the risk.
+
 ---
 
 ## Backend API Specification
@@ -104,3 +107,116 @@ Open your browser at:
 | `POST` | `/students/<person_id>/face` | Enrolls/updates student face photo (base64 JPEG `< 200 KB`) |
 | `DELETE` | `/students/<person_id>` | Removes student from HikCentral |
 | `GET` | `/orgs` | Lists all organizations registered in HikCentral |
+
+---
+
+## Supabase sync worker
+
+Supabase is now the single source of truth for members. `hik_bridge_worker.py` runs on the on-site PC
+that can reach HikCentral and keeps HikCentral in step with Supabase. It only talks to the Supabase Edge
+Function `hik-bridge` (authenticated with `HIK_BRIDGE_KEY`; the Supabase anon key is sent only because
+the Functions gateway requires one).
+
+What it does, in a loop:
+
+1. `ping`, then publishes the gate list (`set_doors`) on start and every 5 minutes.
+2. `claim`s member jobs and applies each one to HikCentral, then reports with `complete`:
+   - person (code, name, valid-from/until dates; no phone or email) is created or updated in the
+     target organization. A person code that already exists in another organization is never overwritten.
+     Members are never deleted: an expired `endTime` makes the doors refuse them.
+   - face photo is uploaded when its registration changed, and removed (person kept) when consent was withdrawn.
+   - access levels are granted/revoked to match the member's gates.
+   - if any step fails the job is reported `ok:false` with the error and is retried by the server.
+3. Every `EVENT_POLL_SECONDS` reads "face recognised, access granted" door events (eventType 196893) for all
+   doors and posts them with `record_events`. The time cursor is kept in `worker_state.json`; on first
+   start it begins 10 minutes back (no history backfill). Windows overlap by 2 minutes; the server dedupes.
+
+### Setup
+
+```bash
+cd /path/to/hik_dashboard
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # then fill in the values
+```
+
+Environment variables (in `.env`):
+
+| Variable | Purpose |
+|---|---|
+| `HIK_HOST`, `HIK_APP_KEY`, `HIK_APP_SECRET`, `HIK_CERT_PATH` | HikCentral OpenAPI access (same as the dashboard) |
+| `HIK_TEST_ORG_CODE` / `HIK_TEST_ORG_NAME` | HikCentral organization members are created in. The worker refuses to start if it can't be found |
+| `SUPABASE_URL` | e.g. `https://<project>.supabase.co` |
+| `SUPABASE_ANON_KEY` | Supabase anon key. Never use the service-role key here |
+| `HIK_BRIDGE_KEY` | Shared secret configured on the `hik-bridge` function |
+| `SYNC_POLL_SECONDS` | Pause between job claims (default 5) |
+| `EVENT_POLL_SECONDS` | Door event poll interval (default 10) |
+| `HIK_WORKER_STATE` | Event cursor file (default `worker_state.json`, git-ignored) |
+| `LOG_LEVEL` | Optional, default `INFO` |
+
+### Run
+
+```bash
+python3 hik_bridge_worker.py
+```
+
+Logs are concise and never include photos, base64 data, signed URLs or keys. Network errors back off up
+to 60 seconds and retry.
+
+### Run as a service on the on-site PC
+
+Windows (the HikCentral PC): use NSSM or Task Scheduler ("At startup", "Run whether user is logged on or
+not", restart on failure) with program `<repo>\.venv\Scripts\python.exe`, argument `hik_bridge_worker.py`,
+and start-in folder `<repo>`.
+
+macOS/Linux (systemd example):
+
+```ini
+[Unit]
+Description=HikCentral Supabase sync worker
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/hik_dashboard
+ExecStart=/opt/hik_dashboard/.venv/bin/python hik_bridge_worker.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Run only one worker per site.
+
+### HikCentral endpoints to verify on site
+
+These calls are not yet confirmed on this HikCentral version (V3.1). Test each one against the site server
+before relying on it:
+
+- `POST /artemis/api/resource/v1/person/face/delete` `{"personId"}` (`HikCentralClient.delete_face`): used
+  when a parent withdraws photo consent. If unsupported, the job fails with HikCentral's error text and is retried.
+- `POST /artemis/api/acs/v1/privilege/group/single/deletePersons` `{"privilegeGroupId", "type": 1, "list": [{"id"}]}`
+  (`HikCentralClient.remove_person_from_access_level`): used when gates are removed from a member.
+- `POST /artemis/api/acs/v1/door/events` with `eventType` instead of `personId`
+  (`HikCentralClient.get_door_events_by_type`): check it returns events for all people and includes
+  `eventId`, `personId`, `doorName` and `eventTime`.
+- Whether `single/addPersons` succeeds when the person is already in the access level (matters when a
+  failed job is retried).
+
+### Tests
+
+Tests mock HikCentral and Supabase (no network). pytest is a dev-only dependency:
+
+```bash
+pip install pytest
+python3 -m pytest tests/
+```
+
+### Retired / superseded
+
+- `cloud_backend/` (the Google Cloud VM SQLite server at 35.244.58.7) is retired. It served student
+  photos without authentication and should be shut down and its data deleted. The dashboard's student
+  list/enrolment routes still point at it and are kept only for reference.
+- The dashboard's own enrolment form is superseded by the app: enrol members in the app and let the
+  worker push them to HikCentral. The dashboard remains useful for diagnostics (status, gates, doors, logs).

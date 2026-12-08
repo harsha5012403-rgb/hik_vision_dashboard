@@ -4,3 +4,6 @@ venv/
 __pycache__/
 *.pyc
 .DS_Store
+worker_state.json
+worker_state.json.tmp
+.pytest_cache/
